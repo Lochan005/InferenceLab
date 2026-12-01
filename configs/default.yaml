@@ -1,0 +1,16 @@
+# Default benchmark profile (model is NOT downloaded by scaffold setup).
+# Override paths and limits for low-RAM (8 GB) CPU runs.
+
+model:
+  id: HuggingFaceTB/SmolLM2-360M-Instruct
+  device: cpu
+  dtype: float32
+
+runtime:
+  max_memory_gb: 6  # headroom for OS and other apps
+  num_threads: null  # null = PyTorch default
+
+benchmark:
+  warmup_runs: 1
+  measured_runs: 3
+  max_new_tokens: 64
