@@ -10,7 +10,7 @@ lifecycle. Successive admissions remain out of scope.
 from __future__ import annotations
 
 import torch
-from transformers import AutoTokenizer, DynamicCache
+from transformers import AutoTokenizer
 
 import continuous_batching_phase3_5_lifecycle as lifecycle
 
@@ -35,31 +35,14 @@ def build_left_padded_prefill_tensors(
     requests: list[RequestState],
     tokenizer: AutoTokenizer,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, list[int]]:
-    """Build left-padded input_ids, masks, and position_ids for joint prefill."""
-    if not requests:
-        raise ValueError("At least one request is required for prefill batching")
-
+    """Compatibility wrapper for the unified lifecycle tensor builder."""
     pad_token_id = tokenizer.pad_token_id
     if pad_token_id is None:
         raise ValueError("Tokenizer has no pad_token_id")
-
-    unpadded_lengths = [len(request.prompt_token_ids) for request in requests]
-    max_width = max(unpadded_lengths)
-
-    padded_rows: list[list[int]] = []
-    mask_rows: list[list[int]] = []
-    for request, unpadded_length in zip(requests, unpadded_lengths):
-        left_pad = max_width - unpadded_length
-        padded_rows.append(
-            [pad_token_id] * left_pad + list(request.prompt_token_ids)
-        )
-        mask_rows.append([0] * left_pad + [1] * unpadded_length)
-
-    input_ids = torch.tensor(padded_rows, dtype=torch.long, device=DEVICE)
-    attention_mask = torch.tensor(mask_rows, dtype=torch.long, device=DEVICE)
-    position_ids = attention_mask.cumsum(dim=-1) - 1
-    position_ids = position_ids.masked_fill(attention_mask == 0, 0)
-    return input_ids, attention_mask, position_ids, unpadded_lengths
+    return lifecycle.build_left_padded_prefill_tensors(
+        requests,
+        pad_token_id=int(pad_token_id),
+    )
 
 
 def prefill_variable_length_requests(
@@ -67,50 +50,17 @@ def prefill_variable_length_requests(
     requests: list[RequestState],
     tokenizer: AutoTokenizer,
 ) -> ActiveBatch:
-    """Prefill a batch of unequal-length prompts in one left-padded forward pass."""
-    if not requests:
-        return ActiveBatch()
-
-    request_ids = [request.request_id for request in requests]
-    if len(set(request_ids)) != len(request_ids):
-        raise ValueError("Initial request IDs must be unique")
-
-    input_ids, attention_mask, position_ids, unpadded_lengths = (
-        build_left_padded_prefill_tensors(requests, tokenizer)
-    )
-    cache = DynamicCache(config=model.config)
-
-    with torch.inference_mode():
-        outputs = model(
-            input_ids=input_ids,
-            attention_mask=attention_mask,
-            position_ids=position_ids,
-            past_key_values=cache,
-            use_cache=True,
-            logits_to_keep=1,
-            return_dict=True,
+    """Compatibility wrapper for the unified Phase 3.5 prefill path."""
+    tokenizer_pad = tokenizer.pad_token_id
+    model_pad = getattr(model.config, "pad_token_id", None)
+    if tokenizer_pad is None or model_pad is None:
+        raise ValueError("Tokenizer and model must define pad_token_id")
+    if int(tokenizer_pad) != int(model_pad):
+        raise ValueError(
+            "Tokenizer and model pad_token_id values differ: "
+            f"tokenizer={tokenizer_pad}, model={model_pad}"
         )
-    cache = outputs.past_key_values
-    if not isinstance(cache, DynamicCache):
-        raise TypeError(f"Expected DynamicCache, got {type(cache).__name__}")
-
-    physical_width = int(cache.get_seq_length())
-    if physical_width != input_ids.shape[1]:
-        raise RuntimeError(
-            "Prefill cache width does not match padded input width: "
-            f"cache={physical_width}, input={input_ids.shape[1]}"
-        )
-
-    next_tokens = torch.argmax(outputs.logits[:, -1], dim=-1)
-    for row, request in enumerate(requests):
-        request.logical_next_position = unpadded_lengths[row]
-        request.record_selected_token(int(next_tokens[row].item()))
-
-    return ActiveBatch(
-        requests=requests.copy(),
-        cache=cache,
-        attention_mask=attention_mask,
-    )
+    return lifecycle._prefill_requests(model, requests)
 
 
 def start_variable_requests(
@@ -119,17 +69,17 @@ def start_variable_requests(
     completed: dict[str, RequestState],
     tokenizer: AutoTokenizer,
 ) -> ActiveBatch:
-    if completed:
-        duplicate_ids = {request.request_id for request in requests}.intersection(
-            completed
+    """Compatibility wrapper for the unified Phase 3.5 lifecycle entry point."""
+    tokenizer_pad = tokenizer.pad_token_id
+    model_pad = getattr(model.config, "pad_token_id", None)
+    if tokenizer_pad is None or model_pad is None:
+        raise ValueError("Tokenizer and model must define pad_token_id")
+    if int(tokenizer_pad) != int(model_pad):
+        raise ValueError(
+            "Tokenizer and model pad_token_id values differ: "
+            f"tokenizer={tokenizer_pad}, model={model_pad}"
         )
-        if duplicate_ids:
-            raise ValueError(
-                f"Initial request IDs already completed: {sorted(duplicate_ids)}"
-            )
-    batch = prefill_variable_length_requests(model, requests, tokenizer)
-    remove_completed_requests(batch, completed)
-    return batch
+    return lifecycle.start_requests(model, requests, completed)
 
 
 def main() -> None:

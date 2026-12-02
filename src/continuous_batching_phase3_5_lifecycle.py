@@ -2,7 +2,8 @@
 Experiment 14, Phase 3.5: independent request lifecycle management.
 
 Adds per-request max-new-token and EOS completion to the validated Phase 3
-DynamicCache design. Initial prompt batching remains equal-length only.
+DynamicCache design. Initial prompts are left-padded for variable-length
+batching while retaining per-request logical positions.
 """
 
 from __future__ import annotations
@@ -217,32 +218,66 @@ def _validate_new_request(
         )
 
 
+def build_left_padded_prefill_tensors(
+    requests: list[RequestState],
+    *,
+    pad_token_id: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, list[int]]:
+    """Build left-padded inputs, masks, and logical prefill position IDs."""
+    if not requests:
+        raise ValueError("At least one request is required for prefill batching")
+    if isinstance(pad_token_id, bool) or not isinstance(pad_token_id, int):
+        raise TypeError(
+            f"pad_token_id must be an integer, got {pad_token_id!r}"
+        )
+    if pad_token_id < 0:
+        raise ValueError(
+            f"pad_token_id must be non-negative, got {pad_token_id}"
+        )
+
+    prompt_lengths = [len(request.prompt_token_ids) for request in requests]
+    prompt_width = max(prompt_lengths)
+    padded_rows: list[list[int]] = []
+    mask_rows: list[list[int]] = []
+    for request, prompt_length in zip(requests, prompt_lengths):
+        left_padding = prompt_width - prompt_length
+        padded_rows.append(
+            [pad_token_id] * left_padding + list(request.prompt_token_ids)
+        )
+        mask_rows.append([0] * left_padding + [1] * prompt_length)
+
+    input_ids = torch.tensor(
+        padded_rows, dtype=torch.long, device=DEVICE
+    )
+    attention_mask = torch.tensor(
+        mask_rows, dtype=torch.long, device=DEVICE
+    )
+    position_ids = attention_mask.cumsum(dim=-1) - 1
+    position_ids = position_ids.masked_fill(attention_mask == 0, 0)
+    return input_ids, attention_mask, position_ids, prompt_lengths
+
+
 def _prefill_requests(
     model,
     requests: list[RequestState],
 ) -> ActiveBatch:
     if not requests:
         return ActiveBatch()
-    prompt_lengths = [len(request.prompt_token_ids) for request in requests]
-    if len(set(prompt_lengths)) != 1:
-        raise ValueError(
-            "Phase 3.5 initial batching requires equal prompt lengths, "
-            f"got {prompt_lengths}"
-        )
     request_ids = [request.request_id for request in requests]
     if len(set(request_ids)) != len(request_ids):
         raise ValueError("Initial request IDs must be unique")
 
-    prompt_width = prompt_lengths[0]
-    input_ids = torch.tensor(
-        [list(request.prompt_token_ids) for request in requests],
-        dtype=torch.long,
-        device=DEVICE,
+    pad_token_id = getattr(model.config, "pad_token_id", None)
+    if pad_token_id is None:
+        raise ValueError(
+            "Model config has no pad_token_id for variable-length prefill"
+        )
+    input_ids, attention_mask, position_ids, prompt_lengths = (
+        build_left_padded_prefill_tensors(
+            requests,
+            pad_token_id=int(pad_token_id),
+        )
     )
-    attention_mask = torch.ones_like(input_ids)
-    position_ids = torch.arange(
-        prompt_width, dtype=torch.long, device=DEVICE
-    ).unsqueeze(0).expand(len(requests), -1)
     cache = DynamicCache(config=model.config)
 
     with torch.inference_mode():
@@ -258,9 +293,14 @@ def _prefill_requests(
     cache = outputs.past_key_values
     if not isinstance(cache, DynamicCache):
         raise TypeError(f"Expected DynamicCache, got {type(cache).__name__}")
+    if cache.get_seq_length() != input_ids.shape[1]:
+        raise RuntimeError(
+            "Prefill cache width does not match padded input width: "
+            f"cache={cache.get_seq_length()}, input={input_ids.shape[1]}"
+        )
     next_tokens = torch.argmax(outputs.logits[:, -1], dim=-1)
     for row, request in enumerate(requests):
-        request.logical_next_position = prompt_width
+        request.logical_next_position = prompt_lengths[row]
         request.record_selected_token(int(next_tokens[row].item()))
     return ActiveBatch(
         requests=requests.copy(),
@@ -512,7 +552,7 @@ def main() -> None:
         create_request(
             tokenizer,
             request_id="A",
-            prompt="What is machine learning?",
+            prompt="?",
             max_new_tokens=1,
         ),
         create_request(
@@ -524,7 +564,7 @@ def main() -> None:
         create_request(
             tokenizer,
             request_id="C",
-            prompt="What is deep learning?",
+            prompt="Explain quantum computing in one sentence.",
             max_new_tokens=16,
         ),
     ]

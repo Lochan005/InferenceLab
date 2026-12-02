@@ -62,7 +62,10 @@ def test_left_padded_tensor_construction() -> None:
     ]
 
     input_ids, attention_mask, position_ids, unpadded_lengths = (
-        phase36.build_left_padded_prefill_tensors(requests, tokenizer)
+        lifecycle.build_left_padded_prefill_tensors(
+            requests,
+            pad_token_id=int(tokenizer.pad_token_id),
+        )
     )
     assert unpadded_lengths == [3, 5]
     assert input_ids.shape == (2, 5)
@@ -105,16 +108,17 @@ def test_variable_length_prefill_shapes_and_logical_positions() -> None:
     max_width = max(unpadded)
 
     input_ids, attention_mask, position_ids, lengths = (
-        phase36.build_left_padded_prefill_tensors(requests, tokenizer)
+        lifecycle.build_left_padded_prefill_tensors(
+            requests,
+            pad_token_id=int(tokenizer.pad_token_id),
+        )
     )
     assert lengths == unpadded
     assert input_ids.shape == (3, max_width)
     assert bool(torch.all(attention_mask.sum(dim=1) == torch.tensor(lengths)))
 
     completed: dict[str, lifecycle.RequestState] = {}
-    batch = phase36.start_variable_requests(
-        model, requests, completed, tokenizer
-    )
+    batch = lifecycle.start_requests(model, requests, completed)
     assert batch.cache is not None
     assert batch.attention_mask is not None
     assert batch.cache.get_seq_length() == max_width
@@ -157,9 +161,7 @@ def test_actual_model_mixed_lengths_and_lifecycle() -> None:
         for request in mixed
     }
     mixed_completed: dict[str, lifecycle.RequestState] = {}
-    mixed_batch = phase36.start_variable_requests(
-        model, mixed, mixed_completed, tokenizer
-    )
+    mixed_batch = lifecycle.start_requests(model, mixed, mixed_completed)
     assert "mixed-short" in mixed_completed
     assert mixed_completed["mixed-short"].completion_reason == "max_new_tokens"
     assert [request.request_id for request in mixed_batch.requests] == [
@@ -197,9 +199,7 @@ def test_actual_model_mixed_lengths_and_lifecycle() -> None:
         for request in eos_requests
     }
     eos_completed: dict[str, lifecycle.RequestState] = {}
-    eos_batch = phase36.start_variable_requests(
-        model, eos_requests, eos_completed, tokenizer
-    )
+    eos_batch = lifecycle.start_requests(model, eos_requests, eos_completed)
 
     pre_decode_cache_len = eos_batch.cache.get_seq_length()
     survivor_key_prefix = [
