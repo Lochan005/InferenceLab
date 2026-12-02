@@ -31,6 +31,10 @@ CompletionReason = Literal[
 ]
 
 
+class AdmissionDeferredError(RuntimeError):
+    """Admission can be retried after the active physical cache grows."""
+
+
 @dataclass
 class RequestState:
     request_id: str
@@ -201,7 +205,12 @@ def _validate_new_request(
     batch: ActiveBatch,
     completed: dict[str, RequestState],
 ) -> None:
-    if request.generated_token_ids or request.completion_reason is not None:
+    if (
+        request.generated_token_ids
+        or request.completion_reason is not None
+        or request.logical_next_position is not None
+        or request.pending_token is not None
+    ):
         raise ValueError(
             f"Request {request.request_id!r} has already started generation"
         )
@@ -450,6 +459,73 @@ def _prefill_single(model, request: RequestState) -> ActiveBatch:
     return _prefill_requests(model, [request])
 
 
+def _new_prefill_request(request: RequestState) -> RequestState:
+    """Create pristine temporary state for transactional waiting prefill."""
+    return RequestState(
+        request_id=request.request_id,
+        prompt=request.prompt,
+        prompt_token_ids=request.prompt_token_ids,
+        max_new_tokens=request.max_new_tokens,
+        eos_token_ids=request.eos_token_ids,
+    )
+
+
+def _runtime_state_snapshot(
+    request: RequestState,
+) -> tuple[list[int], CompletionReason | None, int | None, int | None]:
+    return (
+        request.generated_token_ids,
+        request.completion_reason,
+        request.logical_next_position,
+        request.pending_token,
+    )
+
+
+def _restore_runtime_state(
+    request: RequestState,
+    snapshot: tuple[
+        list[int], CompletionReason | None, int | None, int | None
+    ],
+) -> None:
+    (
+        request.generated_token_ids,
+        request.completion_reason,
+        request.logical_next_position,
+        request.pending_token,
+    ) = snapshot
+
+
+def _commit_runtime_state(
+    destination: RequestState,
+    source: RequestState,
+) -> None:
+    destination.generated_token_ids = source.generated_token_ids.copy()
+    destination.completion_reason = source.completion_reason
+    destination.logical_next_position = source.logical_next_position
+    destination.pending_token = source.pending_token
+
+
+def _validate_admission_capacity(
+    batch: ActiveBatch,
+    max_batch_capacity: int,
+) -> None:
+    if (
+        isinstance(max_batch_capacity, bool)
+        or not isinstance(max_batch_capacity, int)
+        or max_batch_capacity <= 0
+    ):
+        raise ValueError(
+            "max_batch_capacity must be a positive integer, "
+            f"got {max_batch_capacity!r}"
+        )
+    if len(batch.requests) >= max_batch_capacity:
+        raise ValueError(
+            "Admission exceeds maximum batch capacity: "
+            f"active={len(batch.requests)}, waiting=1, "
+            f"capacity={max_batch_capacity}"
+        )
+
+
 def admit_request(
     model,
     batch: ActiveBatch,
@@ -459,23 +535,58 @@ def admit_request(
     max_batch_capacity: int,
 ) -> Literal["admitted", "completed_during_prefill", "started_fresh"]:
     _validate_new_request(request, batch, completed)
-    waiting_batch = _prefill_single(model, request)
-    if request.is_complete:
-        completed[request.request_id] = request
-        # waiting_batch and its prompt-only cache are deliberately discarded.
-        validate_active_batch(batch)
+    validate_active_batch(batch)
+    _validate_admission_capacity(batch, max_batch_capacity)
+
+    if not batch.is_empty:
+        if batch.cache is None:
+            raise RuntimeError("Non-empty active batch lacks a cache")
+        active_length = batch.cache.get_seq_length()
+        waiting_length = len(request.prompt_token_ids)
+        if waiting_length > active_length:
+            raise AdmissionDeferredError(
+                "Waiting prompt cache would be longer than the active cache; "
+                "retry after active decoding grows the physical cache: "
+                f"active_length={active_length}, "
+                f"waiting_length={waiting_length}"
+            )
+
+    temporary_request = _new_prefill_request(request)
+    waiting_batch = _prefill_single(model, temporary_request)
+    original_request_state = _runtime_state_snapshot(request)
+
+    if temporary_request.is_complete:
+        try:
+            _commit_runtime_state(request, temporary_request)
+            completed[request.request_id] = request
+            # The temporary prompt-only cache is deliberately discarded.
+            validate_active_batch(batch)
+        except BaseException:
+            completed.pop(request.request_id, None)
+            _restore_runtime_state(request, original_request_state)
+            raise
         return "completed_during_prefill"
 
     if batch.is_empty:
         if batch.cache is not None or batch.attention_mask is not None:
             raise RuntimeError("Empty batch contains stale decode state")
-        batch.requests = waiting_batch.requests
-        batch.cache = waiting_batch.cache
-        batch.attention_mask = waiting_batch.attention_mask
-        validate_active_batch(batch)
+        original_requests = batch.requests
+        original_cache = batch.cache
+        original_mask = batch.attention_mask
+        try:
+            _commit_runtime_state(request, temporary_request)
+            batch.requests = [request]
+            batch.cache = waiting_batch.cache
+            batch.attention_mask = waiting_batch.attention_mask
+            validate_active_batch(batch)
+        except BaseException:
+            batch.requests = original_requests
+            batch.cache = original_cache
+            batch.attention_mask = original_mask
+            _restore_runtime_state(request, original_request_state)
+            raise
         return "started_fresh"
 
-    validate_active_batch(batch)
     if (
         batch.cache is None
         or batch.attention_mask is None
@@ -488,8 +599,9 @@ def admit_request(
     waiting_length = waiting_batch.cache.get_seq_length()
     prefix_padding = active_length - waiting_length
     if prefix_padding < 0:
-        raise ValueError(
-            "Waiting request cache is longer than the active cache"
+        raise AdmissionDeferredError(
+            "Waiting cache became longer than the active cache during prefill: "
+            f"active_length={active_length}, waiting_length={waiting_length}"
         )
     padded_waiting_mask = F.pad(
         waiting_batch.attention_mask,
@@ -499,19 +611,39 @@ def admit_request(
     prepared_attention_mask = torch.cat(
         [batch.attention_mask, padded_waiting_mask], dim=0
     )
+    prepared_requests = [*batch.requests, temporary_request]
 
-    committed_padding, _ = phase3.merge_left_padded_waiting_cache(
-        batch.cache,
-        waiting_batch.cache,
-        max_batch_capacity=max_batch_capacity,
-    )
-    if committed_padding != prefix_padding:
-        raise RuntimeError("Cache and mask prefix-padding calculations differ")
+    original_requests = batch.requests
+    original_mask = batch.attention_mask
+    original_cache_tensors = [
+        (layer, layer.keys, layer.values) for layer in batch.cache.layers
+    ]
+    try:
+        committed_padding, _ = phase3.merge_left_padded_waiting_cache(
+            batch.cache,
+            waiting_batch.cache,
+            max_batch_capacity=max_batch_capacity,
+        )
+        if committed_padding != prefix_padding:
+            raise RuntimeError(
+                "Cache and mask prefix-padding calculations differ"
+            )
 
-    # Metadata changes only after the transactional cache merge commits.
-    batch.attention_mask = prepared_attention_mask
-    batch.requests.append(request)
-    validate_active_batch(batch)
+        batch.attention_mask = prepared_attention_mask
+        batch.requests = prepared_requests
+        validate_active_batch(batch)
+
+        _commit_runtime_state(request, temporary_request)
+        batch.requests[-1] = request
+        validate_active_batch(batch)
+    except BaseException:
+        for layer, original_keys, original_values in original_cache_tensors:
+            layer.keys = original_keys
+            layer.values = original_values
+        batch.attention_mask = original_mask
+        batch.requests = original_requests
+        _restore_runtime_state(request, original_request_state)
+        raise
     return "admitted"
 
 
