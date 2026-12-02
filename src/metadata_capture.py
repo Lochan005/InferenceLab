@@ -20,7 +20,7 @@ def get_git_commit():
         return None
 
 
-def capture_metadata():
+def capture_metadata(experiment_config=None):
     metadata = {
         "timestamp": datetime.datetime.now().isoformat(),
 
@@ -49,13 +49,25 @@ def capture_metadata():
 
         # Project
         "git_commit": get_git_commit(),
+
+        # Experiment configuration
+        "experiment_config": experiment_config or {},
     }
 
     return metadata
 
 
 if __name__ == "__main__":
-    metadata = capture_metadata()
+    metadata = capture_metadata({
+        "experiment": "metadata_capture_test",
+        "model": "SmolLM2-360M-Instruct",
+        "precision": "FP32",
+        "batch_size": 2,
+        "max_new_tokens": 64,
+        "num_threads": 1,
+        "warmup_runs": 2,
+        "measured_trials": 5
+    })
 
     print(json.dumps(metadata, indent=4))
 

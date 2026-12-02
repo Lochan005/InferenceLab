@@ -16,8 +16,10 @@ Run from project root:
 from __future__ import annotations
 
 import argparse
+import json
 import statistics
 import time
+from pathlib import Path
 from dataclasses import dataclass
 from typing import Literal
 
@@ -25,6 +27,8 @@ import psutil
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer, GenerationConfig
 from transformers.generation.streamers import BaseStreamer
+
+from metadata_capture import capture_metadata
 
 # --- Configuration (aligned with concurrency_benchmark.py) -----------------
 
@@ -49,6 +53,19 @@ DEFAULT_PROMPT_D = "What is a neural network?"
 
 WARMUP_ITERATIONS_PER_BATCH_SIZE = 2
 MEASURED_TRIALS = 5
+
+BENCHMARK_METADATA_PATH = Path("results/batch_scaling_metadata.json")
+
+EXPERIMENT_CONFIG = {
+    "experiment": "batch_size_scaling",
+    "model": MODEL_ID,
+    "precision": "FP32",
+    "batch_sizes": [1, 2, 4],
+    "max_new_tokens": MAX_NEW_TOKENS,
+    "num_threads": NUM_THREADS,
+    "warmup_iterations_per_batch_size": WARMUP_ITERATIONS_PER_BATCH_SIZE,
+    "measured_trials": MEASURED_TRIALS,
+}
 
 # 2 warm-ups per batch size (6 total).
 WARMUP_BATCH_SIZE_ORDER: tuple[BatchSize, ...] = (
@@ -548,6 +565,17 @@ def print_summary(load_time_s: float, records: list[TrialRecord]) -> None:
     print(separator)
 
 
+def save_benchmark_metadata() -> Path:
+    """Persist system + experiment metadata (requires torch thread config already set)."""
+    metadata = capture_metadata(EXPERIMENT_CONFIG)
+    BENCHMARK_METADATA_PATH.parent.mkdir(parents=True, exist_ok=True)
+    with BENCHMARK_METADATA_PATH.open("w", encoding="utf-8") as f:
+        json.dump(metadata, f, indent=4)
+    resolved = BENCHMARK_METADATA_PATH.resolve()
+    print(f"\nBenchmark metadata saved to {resolved}")
+    return resolved
+
+
 def main() -> None:
     args = parse_args()
     labeled_prompts = [
@@ -577,6 +605,7 @@ def main() -> None:
             print_trial_record(
                 build_trial_record(1, bs, reqs, calls, wall)
             )
+        save_benchmark_metadata()
         return
 
     print(
@@ -588,6 +617,7 @@ def main() -> None:
     print("\nMeasured trials (rotating batch-size order):")
     records = run_measured_benchmark(model, tokenizer, labeled_prompts)
     print_summary(load_time_s, records)
+    save_benchmark_metadata()
 
 
 if __name__ == "__main__":
